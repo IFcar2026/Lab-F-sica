@@ -10,6 +10,23 @@ let relatos = [];
 let categorias = [];
 let configSistema = { modo_inventario: 'inativo', ultimo_inventario_data: '' };
 let usuarioLogado = false;
+let tokenSessao = null; // token entregue pelo servidor no login; fica só na memória (some ao recarregar a página)
+
+// --- SEGURANÇA: escape de HTML e validação de links ---
+// Todo texto vindo da planilha (ou digitado por estudantes) passa por esc() antes de entrar em innerHTML.
+function esc(t) {
+    return String(t == null ? '' : t)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+// Só aceita links http(s); bloqueia javascript:, data: etc.
+function urlSegura(u) {
+    const s = String(u == null ? '' : u).trim();
+    return /^https?:\/\/[^\s"'<>]+$/i.test(s) ? s : '';
+}
+function corSegura(c) {
+    return /^#[0-9a-fA-F]{6}$/.test(String(c || '')) ? c : '#7f8c8d';
+}
  
 // --- MAPEAMENTO DE ELEMENTOS ---
 const welcomeScreen = document.getElementById('welcomeScreen');
@@ -26,21 +43,33 @@ const searchBar = document.getElementById('searchBar');
 // uma resposta instável (página HTML de erro em vez de JSON).
 async function requisitarComRetry(fazerRequisicao, tentativas = 3) {
     for (let i = 0; i < tentativas; i++) {
+        let json;
         try {
             const resp = await fazerRequisicao();
             const texto = await resp.text();
-            const json = JSON.parse(texto); // se vier HTML, cai no catch abaixo
-            if (json.erro) throw new Error(json.erro);
-            return json;
+            json = JSON.parse(texto); // se vier HTML, cai no catch abaixo
         } catch (err) {
-            const ultimaTentativa = i === tentativas - 1;
-            if (ultimaTentativa) throw err;
+            if (i === tentativas - 1) throw err;
             await new Promise(r => setTimeout(r, 800 * (i + 1))); // espera um pouco antes de tentar de novo
+            continue;
         }
+        // Erro respondido pelo servidor (senha errada, sessão expirada...) NÃO é repetido:
+        // repetir contaria como várias tentativas erradas.
+        if (json.erro) {
+            const e = new Error(json.erro);
+            e.codigo = json.codigo || '';
+            throw e;
+        }
+        return json;
     }
 }
 
 async function buscarDaPlanilha(tipo, forcar) {
+    // Relatos e os links de manual só vêm do servidor para quem tem token (professor)
+    if (tipo === 'Relatos' && !tokenSessao) return [];
+    if ((tipo === 'Experimentos' || tipo === 'Relatos') && tokenSessao) {
+        return enviarParaPlanilha(tipo, 'ler', {}, { silencioso: true });
+    }
     const sufixo = forcar ? '&forcar=1' : '';
     return requisitarComRetry(() => fetch(`${URL_SCRIPT}?tipo=${tipo}${sufixo}`));
 }
@@ -53,16 +82,28 @@ function definirCarregando(delta) {
     document.body.classList.toggle('operacao-em-andamento', chamadasDeEscritaAtivas > 0);
 }
 
-async function enviarParaPlanilha(tipo, acao, dados) {
-    definirCarregando(1);
+function sessaoExpirada() {
+    tokenSessao = null;
+    usuarioLogado = false;
+    alert("Sua sessão de professor expirou. Entre novamente.");
+    location.reload();
+    return new Promise(() => {}); // a página está recarregando; não deixa o fluxo seguir
+}
+
+async function enviarParaPlanilha(tipo, acao, dados, opcoes) {
+    const silencioso = opcoes && opcoes.silencioso;
+    if (!silencioso) definirCarregando(1);
     try {
         return await requisitarComRetry(() => fetch(URL_SCRIPT, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({ tipo, acao, dados })
+            body: JSON.stringify({ tipo, acao, dados, token: tokenSessao })
         }));
+    } catch (err) {
+        if (err.codigo === 'SESSAO' && tokenSessao) return sessaoExpirada();
+        throw err;
     } finally {
-        definirCarregando(-1);
+        if (!silencioso) definirCarregando(-1);
     }
 }
  
@@ -88,7 +129,7 @@ async function carregarDados(forcar) {
         exibirAvisos();
         if (usuarioLogado) { exibirRelatosPendentes(); exibirRoteirosCadastrados(); }
     } catch (err) {
-        grid.innerHTML = `<div class="no-results">Erro ao carregar dados: ${err.message}</div>`;
+        grid.innerHTML = `<div class="no-results">Erro ao carregar dados: ${esc(err.message)}</div>`;
         console.error(err);
     }
 }
@@ -163,6 +204,11 @@ function mostrarTelaAuth() {
 }
  
 function voltarParaInicio() {
+    if (tokenSessao) {
+        enviarParaPlanilha('Professores', 'logout', {}, { silencioso: true }).catch(() => {});
+        tokenSessao = null;
+    }
+    usuarioLogado = false;
     authScreen.style.display = 'none';
     mainApp.style.display = 'none';
     welcomeScreen.style.display = 'flex';
@@ -198,13 +244,12 @@ async function executarCadastro(event) {
     const chave = document.getElementById('cadChave').value;
  
     if (senha !== senhaConf) { alert("As senhas não coincidem!"); return; }
-    if (senha.length < 4) { alert("Use uma senha com pelo menos 4 caracteres."); return; }
- 
-    const numeroAleatorio = Math.floor(1000000 + Math.random() * 9000000);
-    const novoID = "LF" + numeroAleatorio;
+    if (senha.length < 6) { alert("Use uma senha com pelo menos 6 caracteres."); return; }
  
     try {
-        await enviarParaPlanilha('Professores', 'cadastrar', { id: novoID, nome, senha, chave });
+        // O ID de acesso é gerado pelo servidor
+        const resultado = await enviarParaPlanilha('Professores', 'cadastrar', { nome, senha, chave });
+        const novoID = resultado.id;
         alert(`Cadastrado com sucesso!\n\nSEU ID DE ACESSO: ${novoID}\n\nGuarde esse ID e sua senha, eles serão necessários pra entrar no painel.`);
         document.getElementById('loginId').value = novoID;
         document.getElementById('formCadastro').reset();
@@ -222,12 +267,13 @@ async function executarLogin(event) {
     try {
         const resultado = await enviarParaPlanilha('Professores', 'login', { id, senha });
         if (resultado.autorizado) {
+            tokenSessao = resultado.token;
             usuarioLogado = true;
             authScreen.style.display = 'none';
             welcomeScreen.style.display = 'none';
             mainApp.style.display = 'block';
             adminPanel.style.display = 'block';
-            userStatus.innerHTML = `Modo Administrativo (${resultado.nome})`;
+            userStatus.innerHTML = `Modo Administrativo (${esc(resultado.nome)})`;
             exibirPainelModoInventario();
             carregarDados();
         } else {
@@ -285,7 +331,7 @@ function exibirPainelModoInventario() {
         `;
     } else {
         const ultimaData = configSistema.ultimo_inventario_data
-            ? `<p style="font-size:12px; color:#7f8c8d;">Último inventário concluído em: ${configSistema.ultimo_inventario_data}</p>`
+            ? `<p style="font-size:12px; color:#7f8c8d;">Último inventário concluído em: ${esc(configSistema.ultimo_inventario_data)}</p>`
             : '';
         painel.innerHTML = `
             <p style="font-size:13px; color:#7f8c8d;">Ative pra bloquear a consulta pública enquanto vocês conferem o inventário físico.</p>
@@ -343,13 +389,13 @@ async function cancelarModoInventario() {
 // --- CATEGORIAS DINÂMICAS (cor customizada por categoria) ---
 function corCategoria(nomeArea) {
     const cat = categorias.find(c => (c.nome || '').toLowerCase() === (nomeArea || '').toLowerCase());
-    return cat ? cat.cor : '#7f8c8d'; // cinza como cor padrão pra categoria não encontrada
+    return cat ? corSegura(cat.cor) : '#7f8c8d'; // cinza como cor padrão pra categoria não encontrada
 }
 
 // Monta as <option> de um select de categoria, incluindo a opção de criar uma nova
 function opcoesDeCategoria(valorAtual) {
     const opcoes = categorias.map(c =>
-        `<option value="${c.nome}" ${c.nome === valorAtual ? 'selected' : ''}>${c.nome}</option>`
+        `<option value="${esc(c.nome)}" ${c.nome === valorAtual ? 'selected' : ''}>${esc(c.nome)}</option>`
     ).join('');
     return opcoes + `<option value="__nova__">➕ Criar nova categoria...</option>`;
 }
@@ -381,9 +427,7 @@ async function resolverCategoriaEscolhida(idSelect, idNomeNova, idCorNova) {
 // --- RENDERS ---
 // --- AGRUPAMENTO POR TIPO (uma linha da planilha = uma unidade física) ---
 // Escapa texto para uso seguro dentro de atributos HTML (ex: alt="...")
-function escAttr(t) {
-    return String(t == null ? '' : t).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
+function escAttr(t) { return esc(t); }
 
 function chaveDoGrupo(exp) {
     // A chave é usada em atributos onclick="..." — por isso removemos aspas, <, >, &
@@ -423,8 +467,9 @@ function seloDeStatus(status) {
 }
 
 function montarMiniatura(exp, cor, idUnico) {
-    if (!exp.imagem_url) return '';
-    return `<img src="${exp.imagem_url}" alt="${escAttr(exp.nome)}" class="card-thumb" onerror="this.style.display='none';">`;
+    const src = urlSegura(exp.imagem_url);
+    if (!src) return '';
+    return `<img src="${esc(src)}" alt="${escAttr(exp.nome)}" class="card-thumb" onerror="this.style.display='none';">`;
 }
 
 function exibirExperimentos(lista) {
@@ -455,14 +500,14 @@ function exibirExperimentos(lista) {
 
         const acoesAdmin = usuarioLogado ? `
             <div class="card-header-actions">
-                ${item.manual_url ? `<a href="${item.manual_url}" target="_blank" rel="noopener" class="btn-icon" title="Abrir manual" onclick="event.stopPropagation();">📄</a>` : ''}
-                <button class="btn-icon btn-icon-excluir" onclick="event.stopPropagation(); ${modoInventario ? `removerExperimento(${item.linha})` : `removerGrupo('${chaveDoGrupo(item)}')`}" title="${modoInventario ? 'Remover esta unidade' : 'Remover todas as unidades'}">🗑️</button>
+                ${urlSegura(item.manual_url) ? `<a href="${esc(urlSegura(item.manual_url))}" target="_blank" rel="noopener" class="btn-icon" title="Abrir manual" onclick="event.stopPropagation();">📄</a>` : ''}
+                <button class="btn-icon btn-icon-excluir" onclick="event.stopPropagation(); ${modoInventario ? `removerExperimento(${Number(item.linha)})` : `removerGrupo('${chaveDoGrupo(item)}')`}" title="${modoInventario ? 'Remover esta unidade' : 'Remover todas as unidades'}">🗑️</button>
             </div>
         ` : '';
 
         // No modo inventário o patrimônio vira selo, do lado do status
         const seloPatrimonio = modoInventario
-            ? `<span class="status-badge status-patrimonio">🏷️ ${item.patrimonio || 'sem nº'}</span>`
+            ? `<span class="status-badge status-patrimonio">🏷️ ${esc(item.patrimonio) || 'sem nº'}</span>`
             : '';
 
         // Fora do inventário, um grupo com várias unidades mostra a contagem
@@ -479,13 +524,13 @@ function exibirExperimentos(lista) {
             <div>
                 ${acoesAdmin}
                 <div class="card-top-row">
-                    <span class="badge" style="background-color:${cor}22; color:${cor}; border:1px solid ${cor}55;">${item.area || 'Não Definida'}</span>
+                    <span class="badge" style="background-color:${cor}22; color:${cor}; border:1px solid ${cor}55;">${esc(item.area) || 'Não Definida'}</span>
                     <span style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">${seloPatrimonio}${seloDeStatus(statusExibido)}</span>
                 </div>
-                <h3 style="margin: 5px 0 15px 0; color: var(--primary-color); font-size:16px;">${item.nome}</h3>
+                <h3 style="margin: 5px 0 15px 0; color: var(--primary-color); font-size:16px;">${esc(item.nome)}</h3>
                 ${linhaQuantidade}
-                <p class="info-item"><span class="info-label">Localização:</span> ${item.localizacao || 'Não cadastrada'}</p>
-                <p class="info-item"><span class="info-label">Componentes:</span> ${item.componentes || 'Não catalogados'}</p>
+                <p class="info-item"><span class="info-label">Localização:</span> ${esc(item.localizacao) || 'Não cadastrada'}</p>
+                <p class="info-item"><span class="info-label">Componentes:</span> ${esc(item.componentes) || 'Não catalogados'}</p>
             </div>
         `;
         grid.appendChild(card);
@@ -504,10 +549,10 @@ function exibirAvisos() {
         const item = document.createElement('div');
         item.className = 'notice-item';
  
-        let botaoDeletarAviso = usuarioLogado ? `<button class="btn-delete" style="margin:0;" onclick="removerAviso(${av.linha})">Deletar</button>` : '';
+        let botaoDeletarAviso = usuarioLogado ? `<button class="btn-delete" style="margin:0;" onclick="removerAviso(${Number(av.linha)})">Deletar</button>` : '';
  
         item.innerHTML = `
-            <div><strong>[${av.data}] ${av.autor}:</strong> ${av.texto}</div>
+            <div><strong>[${esc(av.data)}] ${esc(av.autor)}:</strong> ${esc(av.texto)}</div>
             ${botaoDeletarAviso}
         `;
         noticeList.appendChild(item);
@@ -585,7 +630,7 @@ function abrirModalGrupo(chave) {
 
     const listaUnidades = unidades.map(u => `
         <div class="modal-relato-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-            <span>🏷️ ${u.patrimonio || '<em style="color:#7f8c8d;">sem nº</em>'}</span>
+            <span>🏷️ ${esc(u.patrimonio) || '<em style="color:#7f8c8d;">sem nº</em>'}</span>
             ${seloDeStatus(u.status || 'Ativo')}
         </div>
     `).join('');
@@ -594,12 +639,12 @@ function abrirModalGrupo(chave) {
         const opcoesArea = opcoesDeCategoria(ref.area);
         modalConteudo.innerHTML = `
             <button class="modal-fechar" onclick="fecharModal()">✕</button>
-            <h3>${ref.nome}</h3>
+            <h3>${esc(ref.nome)}</h3>
             <p style="font-size:13px; color:#7f8c8d; margin-top:-8px;">${unidades.length} unidade(s) cadastrada(s)</p>
 
             <div class="form-group">
                 <label for="grupoEditNome">Nome do experimento</label>
-                <input type="text" id="grupoEditNome" value="${ref.nome.replace(/"/g, '&quot;')}">
+                <input type="text" id="grupoEditNome" value="${esc(ref.nome)}">
             </div>
             <div class="form-group">
                 <label for="grupoEditArea">Área</label>
@@ -613,23 +658,23 @@ function abrirModalGrupo(chave) {
             </div>
             <div class="form-group">
                 <label for="grupoEditLocal">Localização</label>
-                <input type="text" id="grupoEditLocal" value="${(ref.localizacao || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="grupoEditLocal" value="${esc(ref.localizacao)}">
             </div>
             <div class="form-group">
                 <label for="grupoEditComp">Componentes</label>
-                <input type="text" id="grupoEditComp" value="${(ref.componentes || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="grupoEditComp" value="${esc(ref.componentes)}">
             </div>
             <div class="form-group">
                 <label for="grupoEditImagem">Link da imagem (Google Drive)</label>
-                <input type="text" id="grupoEditImagem" value="${(ref.imagem_url || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="grupoEditImagem" value="${esc(ref.imagem_url)}">
             </div>
             <div class="form-group">
                 <label for="grupoEditManual">Link do manual — visível só para professores</label>
-                <input type="text" id="grupoEditManual" value="${(ref.manual_url || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="grupoEditManual" value="${esc(ref.manual_url)}">
             </div>
             <div class="form-group">
                 <label for="grupoEditRoteiro">Link do roteiro</label>
-                <input type="text" id="grupoEditRoteiro" value="${(ref.roteiro_url || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="grupoEditRoteiro" value="${esc(ref.roteiro_url)}">
             </div>
             <p style="font-size:12px; color:#7f8c8d;">Salvar aplica estes campos a todas as ${unidades.length} unidade(s). Status e patrimônio são editados individualmente no Modo Inventário.</p>
             <button class="btn-admin-action" onclick="salvarEdicaoGrupo('${chave}')">Salvar alterações</button>
@@ -641,16 +686,16 @@ function abrirModalGrupo(chave) {
         `;
         configurarSelectCategoria('grupoEditArea', 'grupoNovaCategoriaBloco');
     } else {
-        const blocoImagem = ref.imagem_url
-            ? `<img src="${ref.imagem_url}" alt="${escAttr(ref.nome)}" style="width:100%; border-radius:8px; margin-bottom:14px;" onerror="this.style.display='none'">`
+        const blocoImagem = urlSegura(ref.imagem_url)
+            ? `<img src="${esc(urlSegura(ref.imagem_url))}" alt="${escAttr(ref.nome)}" style="width:100%; border-radius:8px; margin-bottom:14px;" onerror="this.style.display='none'">`
             : '';
         modalConteudo.innerHTML = `
             <button class="modal-fechar" onclick="fecharModal()">✕</button>
-            <h3>${ref.nome}</h3>
+            <h3>${esc(ref.nome)}</h3>
             ${blocoImagem}
-            <p class="info-item"><span class="info-label">Área:</span> ${ref.area || 'Não definida'}</p>
-            <p class="info-item"><span class="info-label">Localização:</span> ${ref.localizacao || 'Não cadastrada'}</p>
-            <p class="info-item"><span class="info-label">Componentes:</span> ${ref.componentes || 'Não catalogados'}</p>
+            <p class="info-item"><span class="info-label">Área:</span> ${esc(ref.area) || 'Não definida'}</p>
+            <p class="info-item"><span class="info-label">Localização:</span> ${esc(ref.localizacao) || 'Não cadastrada'}</p>
+            <p class="info-item"><span class="info-label">Componentes:</span> ${esc(ref.componentes) || 'Não catalogados'}</p>
             <p class="info-item"><span class="info-label">Unidades:</span> ${unidades.length}</p>
 
             <div class="modal-secao">
@@ -662,7 +707,7 @@ function abrirModalGrupo(chave) {
                 <div class="form-group">
                     <label for="modalRelatoTexto">Reportar problema com este experimento</label>
                     <textarea id="modalRelatoTexto" rows="3" placeholder="Descreva o que você percebeu (informe o nº de patrimônio, se souber)..."></textarea>
-                    <button class="btn-admin-action" style="margin-top:8px;" onclick="reportarProblema(${ref.linha})">Enviar relato</button>
+                    <button class="btn-admin-action" style="margin-top:8px;" onclick="reportarProblema(${Number(ref.linha)})">Enviar relato</button>
                 </div>
             </div>
         `;
@@ -731,7 +776,7 @@ function abrirModalExperimento(linha) {
 
             <div class="form-group">
                 <label for="modalEditNome">Nome do experimento</label>
-                <input type="text" id="modalEditNome" value="${exp.nome.replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditNome" value="${esc(exp.nome)}">
             </div>
             <div class="form-group">
                 <label for="modalEditArea">Área</label>
@@ -745,27 +790,27 @@ function abrirModalExperimento(linha) {
             </div>
             <div class="form-group">
                 <label for="modalEditLocal">Localização</label>
-                <input type="text" id="modalEditLocal" value="${(exp.localizacao || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditLocal" value="${esc(exp.localizacao)}">
             </div>
             <div class="form-group">
                 <label for="modalEditComp">Componentes</label>
-                <input type="text" id="modalEditComp" value="${(exp.componentes || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditComp" value="${esc(exp.componentes)}">
             </div>
             <div class="form-group">
                 <label for="modalEditImagem">Link da imagem (Google Drive)</label>
-                <input type="text" id="modalEditImagem" placeholder="https://drive.google.com/uc?export=view&id=..." value="${(exp.imagem_url || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditImagem" placeholder="https://drive.google.com/uc?export=view&id=..." value="${esc(exp.imagem_url)}">
             </div>
             <div class="form-group">
                 <label for="modalEditManual">Link do manual (PDF no Drive) — visível só para professores</label>
-                <input type="text" id="modalEditManual" placeholder="https://drive.google.com/file/d/.../view" value="${(exp.manual_url || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditManual" placeholder="https://drive.google.com/file/d/.../view" value="${esc(exp.manual_url)}">
             </div>
             <div class="form-group">
                 <label for="modalEditRoteiro">Link do roteiro (PDF no Drive) — aparece na lista de Roteiros</label>
-                <input type="text" id="modalEditRoteiro" placeholder="https://drive.google.com/file/d/.../view" value="${(exp.roteiro_url || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditRoteiro" placeholder="https://drive.google.com/file/d/.../view" value="${esc(exp.roteiro_url)}">
             </div>
             <div class="form-group">
                 <label for="modalEditPatrimonio">Nº de patrimônio (desta unidade)</label>
-                <input type="text" id="modalEditPatrimonio" value="${(exp.patrimonio || '').replace(/"/g, '&quot;')}">
+                <input type="text" id="modalEditPatrimonio" value="${esc(exp.patrimonio)}">
             </div>
             <div class="form-group">
                 <label for="modalEditStatus">Status</label>
@@ -776,7 +821,7 @@ function abrirModalExperimento(linha) {
                     <option value="Desativado" ${statusAtual === 'Desativado' ? 'selected' : ''}>Desativado (sem remover do inventário)</option>
                 </select>
             </div>
-            <button class="btn-admin-action" onclick="salvarEdicaoExperimento(${linha})">Salvar alterações</button>
+            <button class="btn-admin-action" onclick="salvarEdicaoExperimento(${Number(linha)})">Salvar alterações</button>
 
             <div class="modal-secao">
                 <h4>Relatos deste experimento</h4>
@@ -793,34 +838,34 @@ function abrirModalExperimento(linha) {
         } else {
             container.innerHTML = relatosDoItem.map(r => `
                 <div class="modal-relato-item">
-                    <div>${r.descricao}</div>
-                    <div style="color:#7f8c8d; font-size:11px;">${r.data}</div>
+                    <div>${esc(r.descricao)}</div>
+                    <div style="color:#7f8c8d; font-size:11px;">${esc(r.data)}</div>
                     <div class="modal-relato-acoes">
-                        <button class="btn-admin-action" onclick="confirmarRelato(${r.linha}, ${linha})">Confirmar defeito</button>
-                        <button class="btn-icon" onclick="descartarRelato(${r.linha})">Descartar</button>
+                        <button class="btn-admin-action" onclick="confirmarRelato(${Number(r.linha)}, ${Number(linha)})">Confirmar defeito</button>
+                        <button class="btn-icon" onclick="descartarRelato(${Number(r.linha)})">Descartar</button>
                     </div>
                 </div>
             `).join('');
         }
     } else {
-        const blocoImagem = exp.imagem_url
-            ? `<img src="${exp.imagem_url}" alt="${escAttr(exp.nome)}" style="width:100%; border-radius:8px; margin-bottom:14px;" onerror="this.style.display='none'">`
+        const blocoImagem = urlSegura(exp.imagem_url)
+            ? `<img src="${esc(urlSegura(exp.imagem_url))}" alt="${escAttr(exp.nome)}" style="width:100%; border-radius:8px; margin-bottom:14px;" onerror="this.style.display='none'">`
             : '';
 
         modalConteudo.innerHTML = `
             <button class="modal-fechar" onclick="fecharModal()">✕</button>
-            <h3>${exp.nome}</h3>
+            <h3>${esc(exp.nome)}</h3>
             ${blocoImagem}
-            <p class="info-item"><span class="info-label">Área:</span> ${exp.area || 'Não definida'}</p>
-            <p class="info-item"><span class="info-label">Localização:</span> ${exp.localizacao || 'Não cadastrada'}</p>
-            <p class="info-item"><span class="info-label">Componentes:</span> ${exp.componentes || 'Não catalogados'}</p>
-            <p class="info-item"><span class="info-label">Status atual:</span> ${statusAtual}</p>
+            <p class="info-item"><span class="info-label">Área:</span> ${esc(exp.area) || 'Não definida'}</p>
+            <p class="info-item"><span class="info-label">Localização:</span> ${esc(exp.localizacao) || 'Não cadastrada'}</p>
+            <p class="info-item"><span class="info-label">Componentes:</span> ${esc(exp.componentes) || 'Não catalogados'}</p>
+            <p class="info-item"><span class="info-label">Status atual:</span> ${esc(statusAtual)}</p>
 
             <div class="modal-secao">
                 <div class="form-group">
                     <label for="modalRelatoTexto">Reportar problema com este experimento</label>
                     <textarea id="modalRelatoTexto" rows="3" placeholder="Descreva o que você percebeu..."></textarea>
-                    <button class="btn-admin-action" style="margin-top:8px;" onclick="reportarProblema(${linha})">Enviar relato</button>
+                    <button class="btn-admin-action" style="margin-top:8px;" onclick="reportarProblema(${Number(linha)})">Enviar relato</button>
                 </div>
             </div>
         `;
@@ -881,7 +926,7 @@ function exibirRoteirosCadastrados() {
     const contador = document.getElementById('contadorRoteiros');
     if (!lista || !contador) return;
 
-    const comRoteiro = experimentos.filter(e => e.roteiro_url);
+    const comRoteiro = experimentos.filter(e => urlSegura(e.roteiro_url));
     contador.textContent = comRoteiro.length;
 
     if (comRoteiro.length === 0) {
@@ -891,8 +936,8 @@ function exibirRoteirosCadastrados() {
 
     lista.innerHTML = comRoteiro.map(e => `
         <div class="modal-relato-item" style="display:flex; justify-content:space-between; align-items:center;">
-            <strong>${e.nome}</strong>
-            <a href="${e.roteiro_url}" target="_blank" rel="noopener" class="btn-admin-action" style="padding:4px 10px; font-size:12px; text-decoration:none;">Abrir</a>
+            <strong>${esc(e.nome)}</strong>
+            <a href="${esc(urlSegura(e.roteiro_url))}" target="_blank" rel="noopener" class="btn-admin-action" style="padding:4px 10px; font-size:12px; text-decoration:none;">Abrir</a>
         </div>
     `).join('');
 }
@@ -914,12 +959,12 @@ function exibirRelatosPendentes() {
         const nomeExp = exp ? exp.nome : `Experimento (linha ${r.experimento_linha})`;
         return `
             <div class="modal-relato-item">
-                <strong>${nomeExp}</strong>
-                <div>${r.descricao}</div>
-                <div style="color:#7f8c8d; font-size:11px;">${r.data}</div>
+                <strong>${esc(nomeExp)}</strong>
+                <div>${esc(r.descricao)}</div>
+                <div style="color:#7f8c8d; font-size:11px;">${esc(r.data)}</div>
                 <div class="modal-relato-acoes">
-                    <button class="btn-admin-action" onclick="confirmarRelato(${r.linha}, ${r.experimento_linha})">Confirmar defeito</button>
-                    <button class="btn-icon" onclick="descartarRelato(${r.linha})">Descartar</button>
+                    <button class="btn-admin-action" onclick="confirmarRelato(${Number(r.linha)}, ${Number(r.experimento_linha)})">Confirmar defeito</button>
+                    <button class="btn-icon" onclick="descartarRelato(${Number(r.linha)})">Descartar</button>
                 </div>
             </div>
         `;
